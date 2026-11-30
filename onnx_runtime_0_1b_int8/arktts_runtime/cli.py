@@ -16,7 +16,19 @@ def main() -> None:
     parser.add_argument("--model-dir", type=Path, default=ROOT / "model")
     parser.add_argument("--voices-dir", type=Path, default=ROOT / "voices")
     parser.add_argument("--precision", choices=["int8"], default=None)
-    parser.add_argument("--codec-precision", choices=["fp16"], default=None)
+    parser.add_argument(
+        "--codec-precision",
+        choices=["fp16", "fp32"],
+        default=None,
+        help="fp32 needs scripts/optimize_codec.py; it is the CPU default when present",
+    )
+    parser.add_argument("--codec-device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--codec-threads", type=int, default=None)
+    parser.add_argument(
+        "--pipeline",
+        action="store_true",
+        help="decode in chunks while the codes are generated (worth it when the codec runs on a GPU)",
+    )
     parser.add_argument("--text", required=True)
     parser.add_argument("--voice", default="default")
     parser.add_argument("--output", type=Path, default=Path("output.wav"))
@@ -34,8 +46,11 @@ def main() -> None:
         args.precision,
         args.codec_precision,
         args.threads,
+        codec_threads=args.codec_threads,
+        codec_device=args.codec_device,
     )
     audio, codes = runtime.synthesize(
+        pipeline=args.pipeline,
         text=args.text,
         voice=args.voice,
         max_new_tokens=args.max_new_tokens,

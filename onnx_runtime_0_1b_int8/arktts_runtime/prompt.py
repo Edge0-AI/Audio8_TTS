@@ -57,6 +57,26 @@ class PromptBuilder:
     def encode_text(self, text: str) -> list[int]:
         return list(self.tokenizer.encode(text, add_special_tokens=False).ids)
 
+    def shared_prefix_length(self, reference_text: str, reference_codes: np.ndarray) -> int:
+        """Prompt columns that do not depend on the target text.
+
+        Every prompt part is tokenized on its own, so everything up to and including
+        "<|im_start|>user\\n" is the same for every request with this voice. The runtime caches the
+        slow model's state after these columns.
+        """
+        fixed = [
+            "<|im_start|>system\n",
+            "convert the provided text to speech reference to the following:\n\nText:\n",
+            format_reference_text(reference_text),
+            "\n\nSpeech:\n",
+        ]
+        after = ["<|im_end|>\n", "<|im_start|>user\n"]
+        return (
+            sum(len(self.encode_text(part)) for part in fixed)
+            + int(np.asarray(reference_codes).shape[1])
+            + sum(len(self.encode_text(part)) for part in after)
+        )
+
     def build(self, target_text: str, reference_text: str, reference_codes: np.ndarray) -> np.ndarray:
         target = clean_text(target_text)
         if not target:
