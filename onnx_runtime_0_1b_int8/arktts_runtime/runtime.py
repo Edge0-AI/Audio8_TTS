@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Iterator
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import numpy as np
@@ -21,6 +21,20 @@ ORT_DTYPES: dict[str, Any] = {
     "tensor(bool)": np.bool_,
 }
 
+
+
+def _package_file(model_dir: Path, name: object) -> Path:
+    """A file named by runtime_manifest.json, which must stay inside the model package (issue #41).
+
+    The name is checked as written rather than after resolving it: files in a Hugging Face cache
+    snapshot are symlinks into ../../blobs, and those must keep working.
+    """
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"runtime manifest names an invalid model file: {name!r}")
+    relative = PurePosixPath(name.replace("\\", "/"))
+    if relative.is_absolute() or PureWindowsPath(name).drive or ".." in relative.parts:
+        raise ValueError(f"runtime manifest names a file outside the model package: {name!r}")
+    return model_dir / relative
 
 def _session(path: Path, threads: int | None = None) -> ort.InferenceSession:
     if not path.is_file():
@@ -157,9 +171,9 @@ class ArkTtsRuntime:
             self.codec_precision,
             f"codec_decoder_{self.codec_precision}.onnx",
         )
-        self.slow = _session(self.model_dir / slow_name, threads)
-        self.fast = _session(self.model_dir / fast_name, threads)
-        self.decoder = _session(self.model_dir / codec_name, threads)
+        self.slow = _session(_package_file(self.model_dir, slow_name), threads)
+        self.fast = _session(_package_file(self.model_dir, fast_name), threads)
+        self.decoder = _session(_package_file(self.model_dir, codec_name), threads)
 
         self.slow_inputs = {item.name: item for item in self.slow.get_inputs()}
         self.fast_inputs = {item.name: item for item in self.fast.get_inputs()}
