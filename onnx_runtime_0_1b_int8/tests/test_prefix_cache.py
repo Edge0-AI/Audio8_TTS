@@ -83,3 +83,36 @@ def test_iter_audio_chunks_cover_every_frame(runtime) -> None:
         pipeline=True, text="分块解码长度检查。", voice="default", max_new_tokens=10, seed=3
     )
     assert audio.size == codes.shape[1] * hop
+
+
+def test_iter_audio_matches_expected_pcm_at_window_boundaries(runtime, monkeypatch) -> None:
+    from arktts_runtime.runtime import PIPELINE_CHUNK_FRAMES, PIPELINE_LEFT_CONTEXT
+
+    hop = int(runtime.manifest["codec_hop_length"])
+    chunk = PIPELINE_CHUNK_FRAMES
+    context = PIPELINE_LEFT_CONTEXT
+    first_sliding_chunk = (context // chunk + 1) * chunk
+    frame_count = first_sliding_chunk + chunk + 5
+    reference, _ = runtime.voices.load("default")
+    repetitions = (frame_count + reference.shape[1] - 1) // reference.shape[1]
+    codes = np.tile(reference, (1, repetitions))[:, :frame_count]
+    monkeypatch.setattr(runtime, "iter_codes", lambda **kwargs: iter(codes.T))
+
+    chunks = list(runtime.iter_audio())
+    assert [piece.size for piece in chunks] == [chunk * hop] * (frame_count // chunk) + [5 * hop]
+
+    # Until the window starts moving, every chunk has the full history.
+    full = runtime.decode_codes(codes)
+    full_context_chunks = chunks[: first_sliding_chunk // chunk]
+    np.testing.assert_allclose(
+        np.concatenate(full_context_chunks), full[: first_sliding_chunk * hop], atol=1e-3
+    )
+
+    # Compare the first window that drops history and the final partial chunk
+    # with separate decoder calls using exactly the history available to each.
+    sliding_start = first_sliding_chunk - context
+    tail_start = sliding_start + chunk
+    first_window = runtime.decode_codes(codes[:, sliding_start : frame_count - 5])
+    last_window = runtime.decode_codes(codes[:, tail_start:])
+    np.testing.assert_allclose(chunks[-2], first_window[-chunk * hop :], atol=1e-3)
+    np.testing.assert_allclose(chunks[-1], last_window[-5 * hop :], atol=1e-3)

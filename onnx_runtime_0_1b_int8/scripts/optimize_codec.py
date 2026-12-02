@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import collections
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -132,11 +133,13 @@ def main() -> None:
     model = onnx.load(str(source), load_external_data=True)
     to_fp32(model)
     replaced = fast_snake(model)
-    tmp = target.with_name(target.name + ".tmp")
-    onnx.save(model, str(tmp), save_as_external_data=True, all_tensors_to_one_file=True,
-              location=OUTPUT_NAME + ".data", size_threshold=1024)
-    onnx.checker.check_model(str(tmp))
-    tmp.replace(target)
+    # The shipped 0.1B codec fits in one ONNX file. Keeping its tensors inline
+    # lets readers see the entire old or new model during a rebuild.
+    with TemporaryDirectory(prefix=".codec-fp32-", dir=target.parent) as staging_dir:
+        staged = Path(staging_dir) / target.name
+        onnx.save(model, staged)
+        onnx.checker.check_model(str(staged))
+        staged.replace(target)
     print(f"wrote {target} (fp32, {replaced} Snake sin^2 rewritten)")
 
 

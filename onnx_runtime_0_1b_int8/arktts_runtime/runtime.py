@@ -17,9 +17,9 @@ from .voices import VoiceStore
 
 
 LOCAL_FP32_CODEC = "codec_decoder_fp32.onnx"
-# Chunked decoding for iter_audio(). The codec decoder is causal (later frames never change earlier
-# samples) but attends far back: with 128 frames of left context a chunked decode matches a whole
-# decode (log-mel L1 0.18 dB, the same as fp16 vs fp32); 64 frames gave 1.1 dB, 16 gave 2.5 dB.
+# Chunked decoding for iter_audio(). The codec is causal but attends far back,
+# so dropping frames older than 128 can change the waveform. Shorter windows
+# trade more audio differences for less decoder work.
 PIPELINE_CHUNK_FRAMES = 24
 PIPELINE_LEFT_CONTEXT = 128
 PIPELINE_LOOKAHEAD = 0
