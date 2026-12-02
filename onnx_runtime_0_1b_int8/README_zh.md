@@ -74,6 +74,23 @@ Windows PowerShell 推理命令：
   --output outputs\test.wav
 ```
 
+## 提速选项
+
+以下数据在 Jetson AGX Thor（14 个 Arm 核）上测得，4 句 6–9 秒的文本取平均：
+
+- **音色前缀缓存（默认开启）**：目标文本之前的提示（系统提示、参考文本、参考音频编码）对同一个音色是固定的，运行时按音色缓存 slow 模型在这部分之后的状态（默认 4 个音色）。每次请求只预填自己的文本，约 30 个位置，原来约 180 个。输出逐位相同（见 `tests/test_prefix_cache.py`）。
+- **CPU 解码器**：`python scripts/optimize_codec.py --model-dir model`（需要 `pip install onnx`）会生成 `model/codec_decoder_fp32.onnx`：解码器转成 fp32，Snake 激活里的 `sin^2` 改用可向量化的多项式计算。文件存在时运行时自动使用（`--codec-precision fp16` 切回原版）。Thor 8 线程：解码 RTF 0.95 → 0.71；与 fp16 原版的对数梅尔谱差 0.18 dB。
+- **流水线解码（`--pipeline`、`iter_audio()`）**：一边生成编码，一边按 24 帧一块解码。解码器会回看很远，每块要带 128 帧左侧上下文（上下文短了输出会明显变化），解码工作量变成 3–5 倍，所以只有解码器放在 GPU 上才划算：装 `onnxruntime-gpu`（不要装 `onnxruntime`），加 `--codec-device cuda`。
+
+| Thor，4 句平均 | RTF | 拿到第一段音频 |
+| --- | --- | --- |
+| 原版，8 线程 | 2.96 | 20.2 秒 |
+| 前缀缓存 + fp32 解码器，纯 CPU（`--threads 8 --codec-threads 12`） | 1.76 | 12.1 秒 |
+| 同上，CPU 上加 `--pipeline`（`--threads 4 --codec-threads 10`） | 3.03 | 2.7 秒 |
+| 前缀缓存 + `--pipeline --codec-device cuda --threads 4` | 1.17 | 1.7 秒 |
+
+剩下的瓶颈是 slow 模型每一步约 24 ms，在 Thor 上加线程也不变：大部分是图里大量的小算子，以及每步把结果写进整块 2048 长度 KV 缓存的 `ScatterND`，而不是矩阵计算。要做到快于实时，需要重新导出 slow 模型的图。
+
 ## HTTP 服务
 
 服务同时提供与 0.6B ONNX Runtime 相同的本地网页界面。启动后打开

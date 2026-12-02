@@ -102,6 +102,36 @@ Set `ARKTTS_MODEL_DIR` or `ARKTTS_VOICES_DIR` to use another location. The
 runtime always selects `CPUExecutionProvider`; GPU execution is outside the
 scope of this export.
 
+## Speed options
+
+Three optional speedups, measured on a Jetson AGX Thor (14 Arm cores) with four sentences of 6–9 s:
+
+- **Voice prefix cache (always on).** The prompt up to the target text (system prompt, reference
+  text, reference codes) is the same for every request with a voice, so the slow model's state
+  after it is cached per voice (four voices by default). A request then prefills only its own
+  text: about 30 positions instead of about 180. Output is bit-identical (`tests/test_prefix_cache.py`).
+- **CPU codec decoder.** `python scripts/optimize_codec.py --model-dir model` (needs `pip install onnx`)
+  writes `model/codec_decoder_fp32.onnx`: the decoder in fp32 with the Snake activations' `sin^2`
+  computed by a vectorizable polynomial. The runtime uses it automatically when present
+  (`--codec-precision fp16` selects the shipped decoder). Thor, 8 threads: decoder RTF 0.95 -> 0.71;
+  log-mel difference to the fp16 decoder 0.18 dB.
+- **Pipelined decoding (`--pipeline`, `iter_audio()`).** Decodes 24-frame chunks while the codes are
+  generated. The decoder attends far back, so each chunk is decoded with 128 frames of left context
+  (shorter context audibly changes the output); that costs 3–5x the decoder work, so it pays off
+  only with the decoder on a GPU: `--codec-device cuda` with `onnxruntime-gpu` installed instead of
+  `onnxruntime`.
+
+| Thor, mean of 4 sentences | RTF | time to first audio |
+| --- | --- | --- |
+| shipped runtime, 8 threads | 2.96 | 20.2 s |
+| prefix cache + fp32 codec, CPU only (`--threads 8 --codec-threads 12`) | 1.76 | 12.1 s |
+| same, `--pipeline` on the CPU (`--threads 4 --codec-threads 10`) | 3.03 | 2.7 s |
+| prefix cache + `--pipeline --codec-device cuda --threads 4` | 1.17 | 1.7 s |
+
+The remaining limit is the slow model's step, about 24 ms on Thor whatever the thread count: most of
+it is the graph's many small operators and the `ScatterND` that writes each step into the full
+2048-position KV cache, not matrix math. Going faster than real time needs a re-exported slow graph.
+
 ## Local HTTP service
 
 The service includes the same local browser UI as the 0.6B ONNX runtime. Open

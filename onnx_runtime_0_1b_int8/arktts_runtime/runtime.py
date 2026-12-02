@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import queue
 import threading
+from collections import OrderedDict
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -13,6 +16,14 @@ from .prompt import PromptBuilder
 from .voices import VoiceStore
 
 
+LOCAL_FP32_CODEC = "codec_decoder_fp32.onnx"
+# Chunked decoding for iter_audio(). The codec is causal but attends far back,
+# so dropping frames older than 128 can change the waveform. Shorter windows
+# trade more audio differences for less decoder work.
+PIPELINE_CHUNK_FRAMES = 24
+PIPELINE_LEFT_CONTEXT = 128
+PIPELINE_LOOKAHEAD = 0
+
 ORT_DTYPES: dict[str, Any] = {
     "tensor(float)": np.float32,
     "tensor(float16)": np.float16,
@@ -22,7 +33,7 @@ ORT_DTYPES: dict[str, Any] = {
 }
 
 
-def _session(path: Path, threads: int | None = None) -> ort.InferenceSession:
+def _session(path: Path, threads: int | None = None, device: str = "cpu") -> ort.InferenceSession:
     if not path.is_file():
         raise FileNotFoundError(f"ONNX model was not found: {path}")
     options = ort.SessionOptions()
@@ -31,11 +42,27 @@ def _session(path: Path, threads: int | None = None) -> ort.InferenceSession:
     if threads is not None:
         options.intra_op_num_threads = max(1, int(threads))
         options.inter_op_num_threads = max(1, int(threads) // 2)
-    return ort.InferenceSession(
+    providers: list[Any] = ["CPUExecutionProvider"]
+    if device == "cuda":
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            raise RuntimeError("codec_device='cuda' needs onnxruntime-gpu (CUDAExecutionProvider)")
+        cuda_options: dict[str, str] = {}
+        if "fp16" in path.name:
+            # The fp16 graph's dilated convolutions fail cuDNN's heuristic plan query on
+            # Jetson AGX Thor (sm_110); the DEFAULT algorithm runs them.
+            cuda_options["cudnn_conv_algo_search"] = "DEFAULT"
+        providers = [("CUDAExecutionProvider", cuda_options), "CPUExecutionProvider"]
+    session = ort.InferenceSession(
         str(path),
         sess_options=options,
-        providers=["CPUExecutionProvider"],
+        providers=providers,
     )
+    if device == "cuda":
+        # Without this a failing CUDA kernel silently re-creates the session on the CPU.
+        session.disable_fallback()
+        if session.get_providers()[0] != "CUDAExecutionProvider":
+            raise RuntimeError(f"{path.name} did not load on the GPU: {session.get_providers()}")
+    return session
 
 
 def _package_relative_path(name: object) -> PurePosixPath:
@@ -143,8 +170,14 @@ class ArkTtsRuntime:
         precision: str | None = None,
         codec_precision: str | None = None,
         threads: int | None = None,
+        codec_threads: int | None = None,
+        prefix_cache_size: int = 4,
+        codec_device: str = "cpu",
     ):
         self.model_dir = Path(model_dir).resolve()
+        self.prefix_cache_size = max(0, int(prefix_cache_size))
+        self._prefix_cache: OrderedDict[str, dict[str, np.ndarray]] = OrderedDict()
+        self._prefix_lock = threading.Lock()
         manifest_path = self.model_dir / "runtime_manifest.json"
         if not manifest_path.is_file():
             raise FileNotFoundError(f"runtime manifest was not found: {manifest_path}")
@@ -152,10 +185,15 @@ class ArkTtsRuntime:
         self.precision = precision or self.manifest["default_precision"]
         if self.precision not in self.manifest["available_precisions"]:
             raise ValueError(f"unsupported precision: {self.precision}")
-        self.codec_precision = codec_precision or self.manifest.get(
+        available_codec = list(self.manifest.get("available_codec_precisions", ["fp16"]))
+        # scripts/optimize_codec.py writes an fp32 CPU copy of the decoder next to the shipped one.
+        if (self.model_dir / LOCAL_FP32_CODEC).is_file() and "fp32" not in available_codec:
+            available_codec.append("fp32")
+        # The fp32 copy is faster on CPUs, and on a Thor GPU it matches fp16 (RTF 0.12).
+        default_codec = "fp32" if "fp32" in available_codec else self.manifest.get(
             "default_codec_precision", "fp16"
         )
-        available_codec = self.manifest.get("available_codec_precisions", ["fp16"])
+        self.codec_precision = codec_precision or default_codec
         if self.codec_precision not in available_codec:
             raise ValueError(f"unsupported codec precision: {self.codec_precision}")
 
@@ -177,7 +215,12 @@ class ArkTtsRuntime:
 
         self.slow = _session(self.model_dir / slow_name, threads)
         self.fast = _session(self.model_dir / fast_name, threads)
-        self.decoder = _session(self.model_dir / codec_name, threads)
+        self.decoder = _session(
+            self.model_dir / codec_name,
+            codec_threads if codec_threads is not None else threads,
+            codec_device,
+        )
+        self.codec_device = codec_device
 
         self.slow_inputs = {item.name: item for item in self.slow.get_inputs()}
         self.fast_inputs = {item.name: item for item in self.fast.get_inputs()}
@@ -249,6 +292,32 @@ class ArkTtsRuntime:
             )
             for name, fallback in specs.items()
         }
+
+    def _shared_prefix_state(self, prompt: np.ndarray, shared: int) -> dict[str, np.ndarray]:
+        """Slow-model state after the first ``shared`` prompt columns, from the per-voice cache.
+
+        The key is the columns themselves, so a re-registered voice with different codes or
+        reference text never reuses a stale state. Hits return copies; the cached arrays are
+        never written to. Results are bit-identical to prefilling from scratch.
+        """
+        if shared <= 0 or shared >= int(prompt.shape[2]):
+            return self._empty_slow_state()
+        key = hashlib.sha256(np.ascontiguousarray(prompt[:, :, :shared]).tobytes()).hexdigest()
+        with self._prefix_lock:
+            cached = self._prefix_cache.get(key)
+            if cached is not None:
+                self._prefix_cache.move_to_end(key)
+        if cached is None:
+            state = self._empty_slow_state()
+            for position in range(shared):
+                self._slow_step(prompt[:, :, position : position + 1], position, state)
+            cached = {name: value.copy() for name, value in state.items()}
+            with self._prefix_lock:
+                self._prefix_cache[key] = cached
+                while len(self._prefix_cache) > self.prefix_cache_size:
+                    self._prefix_cache.popitem(last=False)
+            return state
+        return {name: value.copy() for name, value in cached.items()}
 
     def _empty_fast_caches(self) -> dict[str, np.ndarray]:
         result: dict[str, np.ndarray] = {}
@@ -404,11 +473,13 @@ class ArkTtsRuntime:
         max_new_tokens = min(max(0, int(max_new_tokens)), max_seq_len - prompt_len)
 
         rng = np.random.default_rng(int(seed))
-        slow_state = self._empty_slow_state()
         logits: np.ndarray | None = None
         hidden: np.ndarray | None = None
-        # The exported hybrid graph is a one-token graph, including prefill.
-        for position in range(prompt_len):
+        # The exported hybrid graph is a one-token graph, including prefill. The columns before the
+        # target text are the same for every request with this voice, so their state is cached.
+        shared = self.prompt_builder.shared_prefix_length(meta["reference_text"], reference_codes)
+        slow_state = self._shared_prefix_state(prompt, shared)
+        for position in range(shared, prompt_len):
             logits, hidden = self._slow_step(prompt[:, :, position : position + 1], position, slow_state)
 
         previous: list[int] = []
@@ -455,12 +526,76 @@ class ArkTtsRuntime:
         audio = self.decoder.run(None, {decoder_input.name: values})[0]
         return np.asarray(audio, dtype=np.float32).reshape(-1)
 
-    def synthesize(self, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
+    def synthesize(self, pipeline: bool = False, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
+        if pipeline:
+            frames: list[np.ndarray] = []
+            audio = np.concatenate(list(self.iter_audio(frames_out=frames, **kwargs)))
+            return audio, np.stack(frames, axis=1)
         frames = list(self.iter_codes(**kwargs))
         if not frames:
             raise RuntimeError("model produced no codec frames")
         codes = np.stack(frames, axis=1)
         return self.decode_codes(codes), codes
+
+    def iter_audio(
+        self,
+        chunk_frames: int = PIPELINE_CHUNK_FRAMES,
+        left_context: int = PIPELINE_LEFT_CONTEXT,
+        lookahead: int = PIPELINE_LOOKAHEAD,
+        frames_out: list[np.ndarray] | None = None,
+        **kwargs: Any,
+    ) -> Iterator[np.ndarray]:
+        """Yield audio while the codes are still being generated.
+
+        The autoregressive models run in a worker thread; this generator decodes each chunk of
+        ``chunk_frames`` frames with ``left_context`` earlier and ``lookahead`` later frames and
+        keeps only the chunk's own samples. ONNX Runtime releases the GIL, so decoding overlaps
+        generation, and the total time is about the slower of the two instead of their sum. Give
+        the two sessions separate cores with ``threads`` and ``codec_threads``.
+        """
+        hop = int(self.manifest["codec_hop_length"])
+        chunk_frames, left_context, lookahead = max(1, int(chunk_frames)), max(0, int(left_context)), max(0, int(lookahead))
+        frames: list[np.ndarray] = frames_out if frames_out is not None else []
+        frames.clear()
+        pending: queue.Queue[np.ndarray | None] = queue.Queue()
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def produce() -> None:
+            try:
+                for frame in self.iter_codes(stop_event=stop, **kwargs):
+                    pending.put(frame)
+            except BaseException as exc:  # re-raised in the consumer
+                errors.append(exc)
+            finally:
+                pending.put(None)
+
+        worker = threading.Thread(target=produce, name="arktts-codes", daemon=True)
+        worker.start()
+        finished, start = False, 0
+        try:
+            while True:
+                while not finished and len(frames) < start + chunk_frames + lookahead:
+                    frame = pending.get()
+                    if frame is None:
+                        finished = True
+                    else:
+                        frames.append(frame)
+                if errors:
+                    raise errors[0]
+                if start >= len(frames):
+                    break
+                end = len(frames) if finished else start + chunk_frames
+                first = max(0, start - left_context)
+                last = min(len(frames), end + lookahead)
+                audio = self.decode_codes(np.stack(frames[first:last], axis=1))
+                yield np.ascontiguousarray(audio[(start - first) * hop : (end - first) * hop])
+                start = end
+            if not frames:
+                raise RuntimeError("model produced no codec frames")
+        finally:
+            stop.set()
+            worker.join()
 
     def stream(self, chunk_frames: int = 12, **kwargs: Any):
         all_frames: list[np.ndarray] = []
