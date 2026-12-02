@@ -3,31 +3,32 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from unittest.mock import Mock
 
 import pytest
 
 pytest.importorskip("onnxruntime")
 
-from arktts_runtime.runtime import ArkTtsRuntime, _package_file
+from arktts_runtime import runtime
+from arktts_runtime.runtime import ArkTtsRuntime, _package_relative_path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = Path(os.getenv("ARKTTS_MODEL_DIR", str(ROOT / "model")))
 
 
 @pytest.mark.parametrize("name", ["slow.onnx", "int8/slow.onnx"])
-def test_names_inside_the_package_are_accepted(tmp_path, name) -> None:
-    assert _package_file(tmp_path, name) == tmp_path / name
+def test_names_inside_the_package_are_accepted(name) -> None:
+    assert _package_relative_path(name) == PurePosixPath(name)
 
 
 @pytest.mark.parametrize(
     "name",
     ["../victim/slow.onnx", "int8/../../slow.onnx", "/etc/slow.onnx", "..\\victim\\slow.onnx", "C:/slow.onnx", "", None],
 )
-def test_names_outside_the_package_are_rejected(tmp_path, name) -> None:
+def test_names_outside_the_package_are_rejected(name) -> None:
     with pytest.raises(ValueError):
-        _package_file(tmp_path, name)
+        _package_relative_path(name)
 
 
 def _package_of_links(src: Path, dst: Path) -> None:
@@ -51,19 +52,23 @@ def test_symlinked_package_still_loads(linked_package, tmp_path) -> None:
     assert runtime.slow is not None and runtime.decoder is not None
 
 
-@pytest.mark.parametrize("key", ["slow_decode_models", "fast_models", "codec_models"])
-def test_manifest_escape_is_rejected_before_loading(linked_package, tmp_path, key) -> None:
-    manifest_path = linked_package / "runtime_manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    victim = tmp_path / "victim"
-    victim.mkdir()
-    precision = manifest.get("default_codec_precision", "fp16") if key == "codec_models" else manifest["default_precision"]
-    original = manifest.get(key, {}).get(precision)
-    if original is None:
-        pytest.skip(f"manifest has no {key}[{precision}]")
-    shutil.copy(linked_package / original, victim / "graph.onnx")  # a real graph, so only the check can stop it
-    manifest[key][precision] = "../victim/graph.onnx"
-    manifest_path.unlink()
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(ValueError, match="outside the model package"):
-        ArkTtsRuntime(linked_package, tmp_path / "voices", threads=1)
+@pytest.mark.parametrize(
+    ("key", "precision"),
+    [("slow_decode_models", "int8"), ("fast_models", "int8"), ("codec_models", "fp16")],
+)
+def test_invalid_model_path_is_rejected_before_creating_any_session(
+    tmp_path, monkeypatch, key, precision
+) -> None:
+    manifest = {
+        "default_precision": "int8",
+        "available_precisions": ["int8"],
+        key: {precision: None},
+    }
+    (tmp_path / "runtime_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    create_session = Mock()
+    monkeypatch.setattr(runtime, "_session", create_session)
+
+    with pytest.raises(ValueError, match="invalid model file"):
+        ArkTtsRuntime(tmp_path, tmp_path / "voices", threads=1)
+
+    create_session.assert_not_called()

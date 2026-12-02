@@ -19,20 +19,6 @@ ORT_DTYPES = {
 }
 
 
-
-def _package_file(model_dir: Path, name: object) -> Path:
-    """A file named by runtime_manifest.json, which must stay inside the model package (issue #41).
-
-    The name is checked as written rather than after resolving it: files in a Hugging Face cache
-    snapshot are symlinks into ../../blobs, and those must keep working.
-    """
-    if not isinstance(name, str) or not name:
-        raise ValueError(f"runtime manifest names an invalid model file: {name!r}")
-    relative = PurePosixPath(name.replace("\\", "/"))
-    if relative.is_absolute() or PureWindowsPath(name).drive or ".." in relative.parts:
-        raise ValueError(f"runtime manifest names a file outside the model package: {name!r}")
-    return model_dir / relative
-
 def _session(path: Path, threads: int | None = None) -> ort.InferenceSession:
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -41,6 +27,20 @@ def _session(path: Path, threads: int | None = None) -> ort.InferenceSession:
         options.intra_op_num_threads = int(threads)
         options.inter_op_num_threads = max(1, int(threads) // 2)
     return ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+
+
+def _package_relative_path(name: object) -> PurePosixPath:
+    """A file named by runtime_manifest.json, which must stay inside the model package (issue #41).
+
+    The path is checked without resolving symlinks: files in a Hugging Face cache
+    snapshot are symlinks into ../../blobs, and those must keep working.
+    """
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"runtime manifest names an invalid model file: {name!r}")
+    relative = PurePosixPath(name.replace("\\", "/"))
+    if relative.is_absolute() or PureWindowsPath(relative.as_posix()).drive or ".." in relative.parts:
+        raise ValueError(f"runtime manifest names a file outside the model package: {name!r}")
+    return relative
 
 
 def _sample(logits: np.ndarray, temperature: float, top_p: float, top_k: int, rng) -> int:
@@ -82,19 +82,14 @@ class ArkTtsRuntime:
         available_codec = self.manifest.get("available_codec_precisions", ["fp16"])
         if self.codec_precision not in available_codec:
             raise ValueError(f"unsupported codec precision: {self.codec_precision}")
-        self.slow = _session(
-            _package_file(self.model_dir, f"slow_ar_{self.precision}.onnx"),
-            threads,
-        )
-        self.fast = _session(
-            _package_file(self.model_dir, f"fast_ar_{self.precision}.onnx"),
-            threads,
-        )
         codec_models = self.manifest.get("codec_models", {"fp16": "codec_decoder_fp16.onnx"})
-        self.decoder = _session(
-            _package_file(self.model_dir, codec_models[self.codec_precision]),
-            threads,
-        )
+        slow_name = _package_relative_path(f"slow_ar_{self.precision}.onnx")
+        fast_name = _package_relative_path(f"fast_ar_{self.precision}.onnx")
+        codec_name = _package_relative_path(codec_models[self.codec_precision])
+
+        self.slow = _session(self.model_dir / slow_name, threads)
+        self.fast = _session(self.model_dir / fast_name, threads)
+        self.decoder = _session(self.model_dir / codec_name, threads)
         self.prompt_builder = PromptBuilder(
             self.model_dir / "tokenizer",
             self.manifest["semantic_begin_id"],
